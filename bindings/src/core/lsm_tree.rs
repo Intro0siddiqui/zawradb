@@ -1923,13 +1923,10 @@ impl LSMTree {
         for level in &self.inner.levels {
             let sstables = level.read();
             for sstable in sstables.iter() {
-                if !prefix.is_empty() {
-                    if let Some(bf) = &sstable.bloom_filter {
-                        if !bf.might_contain(prefix) && !bf.might_contain(extract_prefix(prefix)) {
-                            continue;
-                        }
-                    }
-                }
+                // No bloom-filter skip for prefix scans: the filter holds full
+                // keys (and extract_prefix(fullkey)), so a raw scan prefix
+                // (e.g. binary bincode keys) almost never matches and entries
+                // would be silently skipped. seek_prefix bounds the work.
                 let sst_clone = Arc::clone(sstable);
                 let cell = SSTableIterCell::new(sst_clone, |sst| sst.seek_prefix(prefix));
 
@@ -1985,13 +1982,11 @@ impl LSMTree {
         for level in &self.inner.levels {
             let sstables = level.read();
             for sstable in sstables.iter().rev() {
-                if !prefix.is_empty() {
-                    if let Some(bf) = &sstable.bloom_filter {
-                        if !bf.might_contain(prefix) && !bf.might_contain(extract_prefix(prefix)) {
-                            continue;
-                        }
-                    }
-                }
+                // No bloom-filter skip for prefix scans: the filter holds full
+                // keys (and extract_prefix(fullkey)), so a raw scan prefix
+                // (e.g. binary bincode keys) almost never matches and entries
+                // would be silently skipped. The index binary-search +
+                // starts_with break below already bounds the scan work.
                 let start_idx = if prefix.is_empty() {
                     0
                 } else {
