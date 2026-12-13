@@ -447,12 +447,32 @@ self_cell!(
 
 struct SSTableStreamWrapper {
     cell: SSTableIterCell,
+    prefix: Vec<u8>,
+    done: bool,
 }
 
 impl Iterator for SSTableStreamWrapper {
     type Item = io::Result<KVEntry>;
     fn next(&mut self) -> Option<Self::Item> {
-        self.cell.with_dependent_mut(|_sst, iter| iter.next())
+        if self.done {
+            return None;
+        }
+        let res = self.cell.with_dependent_mut(|_sst, iter| iter.next());
+        // Entries are sorted, so once a key passes the prefix range
+        // (key > prefix and not starting with it) no later key can match.
+        // Seek-restart entries < prefix are yielded through; MergeIterator
+        // skips those.
+        if !self.prefix.is_empty() {
+            if let Some(Ok(entry)) = &res {
+                if entry.key.as_slice() > self.prefix.as_slice()
+                    && !entry.key.starts_with(&self.prefix)
+                {
+                    self.done = true;
+                    return None;
+                }
+            }
+        }
+        res
     }
 }
 
@@ -525,6 +545,18 @@ impl<'a> Iterator for MergeIterator<'a> {
             let src = &mut self.sources[node.iter_index];
             let mut current_entry = src.current_entry.take().unwrap();
             let key = current_entry.key.clone();
+
+            // The heap holds the head of every (sorted) source, so the
+            // popped node is the smallest remaining key overall. If it
+            // has passed the prefix range, no later key from any source
+            // can match: every remaining head is >= key, and every later
+            // entry within a source is >= its head.
+            if !self.prefix.is_empty()
+                && key.as_slice() > self.prefix.as_slice()
+                && !key.starts_with(&self.prefix)
+            {
+                return None;
+            }
 
             if let Some(res) = src.iter.next() {
                 match res {
@@ -660,6 +692,9 @@ where
     f()
 }
 
+// Retained as public API; no longer inserted into SSTable bloom filters
+// (prefix scans no longer consult the bloom filter, see scan paths).
+#[allow(dead_code)]
 pub fn extract_prefix(key: &[u8]) -> &[u8] {
     if let Some(pos) = key.iter().position(|&b| b == b':') {
         &key[..=pos] // include the delimiter ':'
@@ -853,11 +888,10 @@ impl SSTable {
                     unsafe { Mmap::map(&mmap_file) }
                 })?;
                 
-                // Build Bloom Filter (including prefixes)
-                let mut bloom = BloomFilter::new(index.len() * 2, 0.01);
+                // Build Bloom Filter (full keys only, for point lookups in SSTable::get)
+                let mut bloom = BloomFilter::new(index.len(), 0.01);
                 for idx in &index {
                     bloom.add(&idx.key);
-                    bloom.add(extract_prefix(&idx.key));
                 }
 
                 Ok(Self {
@@ -1051,11 +1085,10 @@ impl SSTable {
             }
         }
         
-        // Build Bloom Filter (including prefixes)
-        let mut bloom = BloomFilter::new(index.len() * 2, 0.01);
+        // Build Bloom Filter (full keys only, for point lookups in SSTable::get)
+        let mut bloom = BloomFilter::new(index.len(), 0.01);
         for idx in &index {
             bloom.add(&idx.key);
-            bloom.add(extract_prefix(&idx.key));
         }
 
         Ok(Self {
@@ -1918,20 +1951,57 @@ impl LSMTree {
             });
         }
 
-        // 2. SSTable Iterators
-        let mut source_id = 16;
+        // 2. Frozen memtable buffers (older than the active memtables,
+        // newer than any SSTable). Entries are cloned under the lock and
+        // the lock is then dropped; if the flush thread wins the race and
+        // turns them into an SSTable first, MergeIterator dedupes by key.
+        for (i, frozen_slot) in self.inner.frozen.iter().enumerate() {
+            let frozen_entries: Vec<KVEntry> = {
+                let guard = frozen_slot.lock().unwrap();
+                match guard.as_ref() {
+                    Some(mem) => {
+                        if prefix.is_empty() {
+                            mem.entries.values().cloned().collect()
+                        } else {
+                            mem.entries
+                                .range(prefix.to_vec()..)
+                                .take_while(|(k, _)| k.starts_with(prefix))
+                                .map(|(_, v)| v.clone())
+                                .collect()
+                        }
+                    }
+                    None => Vec::new(),
+                }
+            };
+            if !frozen_entries.is_empty() {
+                iters.push(SourceIterator {
+                    iter: Box::new(frozen_entries.into_iter().map(Ok)),
+                    source_id: 16 + i,
+                });
+            }
+        }
+
+        // 3. SSTable Iterators (newest first, matching scan_with_predicate:
+        // within a level the last-pushed table is newest, and the smaller
+        // source_id wins HeapNode same-key/same-timestamp ties)
+        let mut source_id = 32;
         for level in &self.inner.levels {
             let sstables = level.read();
-            for sstable in sstables.iter() {
+            for sstable in sstables.iter().rev() {
                 // No bloom-filter skip for prefix scans: the filter holds full
-                // keys (and extract_prefix(fullkey)), so a raw scan prefix
-                // (e.g. binary bincode keys) almost never matches and entries
-                // would be silently skipped. seek_prefix bounds the work.
+                // keys, so a raw scan prefix (e.g. binary bincode keys) almost
+                // never matches and entries would be silently skipped.
+                // seek_prefix bounds the start; SSTableStreamWrapper and
+                // MergeIterator bound the tail.
                 let sst_clone = Arc::clone(sstable);
                 let cell = SSTableIterCell::new(sst_clone, |sst| sst.seek_prefix(prefix));
 
                 iters.push(SourceIterator {
-                    iter: Box::new(SSTableStreamWrapper { cell }),
+                    iter: Box::new(SSTableStreamWrapper {
+                        cell,
+                        prefix: prefix.to_vec(),
+                        done: false,
+                    }),
                     source_id,
                 });
                 source_id += 1;
@@ -1978,15 +2048,64 @@ impl LSMTree {
             }
         }
 
+        // 1b. Frozen memtables (older than active memtables, newer than
+        // SSTables). Entries are cloned first so the frozen lock is not
+        // held across predicate/blob resolution below. First/newest wins:
+        // keys already present from the active memtables are skipped.
+        for frozen_slot in &self.inner.frozen {
+            let frozen_entries: Vec<(Vec<u8>, KVEntry)> = {
+                let guard = frozen_slot.lock().unwrap();
+                match guard.as_ref() {
+                    Some(mem) => {
+                        if prefix.is_empty() {
+                            mem.entries.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+                        } else {
+                            mem.entries
+                                .range(prefix.to_vec()..)
+                                .take_while(|(k, _)| k.starts_with(prefix))
+                                .map(|(k, v)| (k.clone(), v.clone()))
+                                .collect()
+                        }
+                    }
+                    None => Vec::new(),
+                }
+            };
+
+            for (key, entry) in &frozen_entries {
+                if results.contains_key(key) {
+                    continue;
+                }
+                let mut deref_entry = entry.clone();
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                if deref_entry.expires_at > 0 && deref_entry.expires_at < now {
+                    results.insert(key.clone(), None);
+                    continue;
+                }
+                if deref_entry.entry_type == EntryType::BlobIndex && !deref_entry.deleted {
+                    if let Some(ptr) = BlobPointer::decode(&deref_entry.value) {
+                        if let Ok(val) = self.inner.blob_log.get(&ptr) {
+                            deref_entry.value = val;
+                        }
+                    }
+                }
+
+                if !deref_entry.deleted && predicate(&deref_entry) {
+                    results.insert(key.clone(), Some(deref_entry));
+                } else {
+                    results.insert(key.clone(), None);
+                }
+            }
+        }
+
         // 2. Levels (newest SSTables first)
         for level in &self.inner.levels {
             let sstables = level.read();
             for sstable in sstables.iter().rev() {
                 // No bloom-filter skip for prefix scans: the filter holds full
-                // keys (and extract_prefix(fullkey)), so a raw scan prefix
-                // (e.g. binary bincode keys) almost never matches and entries
-                // would be silently skipped. The index binary-search +
-                // starts_with break below already bounds the scan work.
+                // keys, so a raw scan prefix (e.g. binary bincode keys) almost
+                // never matches and entries would be silently skipped. The
+                // index binary-search + starts_with break below already
+                // bounds the scan work.
                 let start_idx = if prefix.is_empty() {
                     0
                 } else {
@@ -2002,6 +2121,10 @@ impl LSMTree {
                         // Directly read from mmap
                         if let Some(mut kv) = sstable.get_at_index(idx) {
                             if kv.expires_at > 0 && kv.expires_at < SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64 {
+                                // Tombstone: an expired newer entry must
+                                // shadow older levels' live entries (mirrors
+                                // the memtable branch above).
+                                results.insert(idx.key.clone(), None);
                                 continue;
                             }
                             if kv.entry_type == EntryType::BlobIndex && !kv.deleted {
@@ -2248,6 +2371,44 @@ impl LSMTreeInner {
                 }
             } else {
                 return Some(entry);
+            }
+        }
+
+        // 1b. Frozen memtable buffer for this shard (older than the active
+        // memtable, newer than any SSTable)
+        {
+            let frozen_guard = self.frozen[shard].lock().unwrap();
+            if let Some(frozen_mem) = frozen_guard.as_ref() {
+                if let Some(entry_ref) = frozen_mem.get(key) {
+                    let entry = entry_ref.clone();
+                    if entry.entry_type == EntryType::Increment {
+                        has_increments = true;
+                        if entry.value.len() == 8 {
+                            let mut arr = [0u8; 8];
+                            arr.copy_from_slice(&entry.value);
+                            delta_sum = delta_sum.wrapping_add(i64::from_le_bytes(arr));
+                        }
+                        if newest_entry.is_none() {
+                            newest_entry = Some(entry.clone());
+                        }
+                    } else if has_increments {
+                        let mut final_entry = newest_entry.clone().unwrap();
+                        let base_val = if entry.value.len() == 8 {
+                            let mut arr = [0u8; 8];
+                            arr.copy_from_slice(&entry.value);
+                            i64::from_le_bytes(arr)
+                        } else {
+                            0
+                        };
+                        let sum = base_val.wrapping_add(delta_sum);
+                        final_entry.value = sum.to_le_bytes().to_vec();
+                        final_entry.entry_type = EntryType::Insert;
+                        final_entry.deleted = false;
+                        return Some(final_entry);
+                    } else {
+                        return Some(entry);
+                    }
+                }
             }
         }
 
