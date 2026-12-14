@@ -1,5 +1,5 @@
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Write, Seek};
+use std::io::{self, BufReader, BufWriter, Write, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -109,6 +109,7 @@ impl WALManager {
         
         retry_on_permission_denied(|| {
             file.set_len(0)?;
+            file.seek(SeekFrom::Start(0))?;
             file.sync_all()
         })
     }
@@ -196,5 +197,70 @@ mod tests {
 
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].key, b"key1");
+    }
+
+    #[test]
+    fn test_wal_truncate_resets_seek_offset_and_replays_cleanly() {
+        let dir = tempdir().unwrap();
+        let wal_path = dir.path().join("truncate_seek.wal");
+
+        let mut expected_post_bytes = Vec::new();
+        {
+            let mut wal = WALManager::new(&wal_path).unwrap();
+
+            let mut pre1 = BDBLogEntry::new(EntryType::Insert, b"pre_key_1".to_vec(), b"pre_value_1".to_vec());
+            let mut pre2 = BDBLogEntry::new(EntryType::Insert, b"pre_key_2".to_vec(), b"pre_value_2".to_vec());
+            wal.log(&mut pre1).unwrap();
+            wal.log(&mut pre2).unwrap();
+
+            // Wait until the background writer thread has flushed the pre-truncation records
+            // so the underlying file descriptor offset is guaranteed to be > 0.
+            let mut pre_flushed = false;
+            for _ in 0..500 {
+                if wal.read_all().unwrap().len() == 2 {
+                    pre_flushed = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(2));
+            }
+            assert!(pre_flushed, "pre-truncation WAL records did not flush in time");
+            assert!(
+                std::fs::metadata(&wal_path).unwrap().len() > 0,
+                "WAL file should be non-empty before truncation"
+            );
+
+            wal.truncate().unwrap();
+            assert_eq!(
+                std::fs::metadata(&wal_path).unwrap().len(),
+                0,
+                "WAL file should be 0 bytes immediately after truncation"
+            );
+
+            let mut post1 = BDBLogEntry::new(EntryType::Insert, b"post_key_1".to_vec(), b"post_value_1".to_vec());
+            let mut post2 = BDBLogEntry::new(EntryType::Update, b"post_key_2".to_vec(), b"post_value_2".to_vec());
+            post1.write(&mut expected_post_bytes).unwrap();
+            post2.write(&mut expected_post_bytes).unwrap();
+            wal.log(&mut post1).unwrap();
+            wal.log(&mut post2).unwrap();
+        }
+
+        let raw = std::fs::read(&wal_path).unwrap();
+        assert_eq!(
+            raw.len(),
+            expected_post_bytes.len(),
+            "post-truncation WAL size must match only post-truncation records with no sparse hole"
+        );
+        assert_ne!(raw[0], 0, "WAL must not start with leading NUL bytes after truncation");
+        assert_eq!(raw, expected_post_bytes);
+
+        let wal = WALManager::new(&wal_path).unwrap();
+        let entries = wal.read_all().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].entry_type, EntryType::Insert);
+        assert_eq!(entries[0].key, b"post_key_1");
+        assert_eq!(entries[0].value, b"post_value_1");
+        assert_eq!(entries[1].entry_type, EntryType::Update);
+        assert_eq!(entries[1].key, b"post_key_2");
+        assert_eq!(entries[1].value, b"post_value_2");
     }
 }
