@@ -4,7 +4,7 @@ use std::io::{self, Read, Write, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
-use std::collections::{BTreeMap, BinaryHeap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashSet, VecDeque};
 use std::cmp::Ordering;
 use parking_lot::{RwLock, RwLockReadGuard};
 use memmap2::Mmap;
@@ -1146,7 +1146,7 @@ pub struct CompactionQueue {
 
 pub struct LSMTreeInner {
     pub memtable: [RwLock<MemTable>; 16],
-    pub frozen: [Mutex<Option<Arc<MemTable>>>; 16],
+    pub frozen: [Mutex<VecDeque<Arc<MemTable>>>; 16],
     pub flush_lock: Mutex<()>,
     pub levels: Vec<RwLock<Vec<Arc<SSTable>>>>, // 10 levels
     pub base_path: PathBuf,
@@ -1163,6 +1163,7 @@ pub struct LSMTreeInner {
     pub flush_pending: std::sync::atomic::AtomicBool,
     pub flush_seq: AtomicU64,
     pub last_truncated_seq: AtomicU64,
+    pub write_gen: AtomicU64,
     pub power_save_mode: std::sync::atomic::AtomicBool,
     pub low_memory_mode: std::sync::atomic::AtomicBool,
     pub shutdown: Arc<std::sync::atomic::AtomicBool>,
@@ -1241,8 +1242,8 @@ impl LSMTree {
             .try_into()
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "Failed to initialize sharded memtable"))?;
 
-        let frozen: [Mutex<Option<Arc<MemTable>>>; 16] = (0..16)
-            .map(|_| Mutex::new(None))
+        let frozen: [Mutex<VecDeque<Arc<MemTable>>>; 16] = (0..16)
+            .map(|_| Mutex::new(VecDeque::new()))
             .collect::<Vec<_>>()
             .try_into()
             .map_err(|_| io::Error::new(io::ErrorKind::Other, "Failed to initialize frozen buffers"))?;
@@ -1380,6 +1381,7 @@ impl LSMTree {
             flush_pending: std::sync::atomic::AtomicBool::new(false),
             flush_seq: AtomicU64::new(0),
             last_truncated_seq: AtomicU64::new(0),
+            write_gen: AtomicU64::new(0),
             power_save_mode: std::sync::atomic::AtomicBool::new(false),
             low_memory_mode: std::sync::atomic::AtomicBool::new(false),
             shutdown: Arc::clone(&shutdown),
@@ -1534,48 +1536,57 @@ impl LSMTree {
                     flush_inner.flush_pending.store(false, AtomicOrdering::SeqCst);
                 }
 
-                // Process each shard's frozen buffer while keeping it visible until published to L0
+                // Process each shard's frozen queue FIFO (oldest first) while keeping
+                // each MemTable visible until atomically published to L0.
                 {
                     let _flush_guard = flush_inner.flush_lock.lock().unwrap();
                     for shard in 0..16 {
-                        let frozen = flush_inner.frozen[shard].lock().unwrap().clone();
-                        if let Some(mem) = frozen {
+                        loop {
+                            let front = flush_inner.frozen[shard].lock().unwrap().front().cloned();
+                            let Some(mem) = front else {
+                                break;
+                            };
                             if mem.is_empty() {
-                                let mut slot = flush_inner.frozen[shard].lock().unwrap();
-                                if slot.as_ref().map_or(false, |cur| Arc::ptr_eq(cur, &mem)) {
-                                    *slot = None;
+                                let mut queue = flush_inner.frozen[shard].lock().unwrap();
+                                if let Some(pos) = queue.iter().position(|cur| Arc::ptr_eq(cur, &mem)) {
+                                    queue.remove(pos);
                                 }
                                 continue;
                             }
 
-                            if let Ok(sstable) = SSTable::create(
+                            match SSTable::create(
                                 0, &mem.entries, &flush_inner.base_path,
                                 flush_inner.table_type, None,
                                 flush_inner.config.lsm_tree.verify_checksums,
                             ) {
-                                let sstable = Arc::new(sstable);
-                                {
-                                    let mut l0 = flush_inner.levels[0].write();
-                                    l0.push(sstable);
-                                }
-                                {
-                                    let mut slot = flush_inner.frozen[shard].lock().unwrap();
-                                    if slot.as_ref().map_or(false, |cur| Arc::ptr_eq(cur, &mem)) {
-                                        *slot = None;
+                                Ok(sstable) => {
+                                    let sstable = Arc::new(sstable);
+                                    {
+                                        // Lock order: flush_lock -> levels[0] -> frozen[shard]
+                                        let mut l0 = flush_inner.levels[0].write();
+                                        l0.push(sstable);
+                                        let mut queue = flush_inner.frozen[shard].lock().unwrap();
+                                        if let Some(pos) = queue.iter().position(|cur| Arc::ptr_eq(cur, &mem)) {
+                                            queue.remove(pos);
+                                        }
                                     }
+                                    flush_inner.clone().trigger_compaction(0);
                                 }
-                                flush_inner.clone().trigger_compaction(0);
+                                Err(_) => break,
                             }
                         }
                     }
 
-                    // WAL truncation: check if all shards are flushed
+                    // WAL truncation: only truncate if all active memtables and frozen
+                    // queues are empty while holding wal.write() (no in-flight writes).
                     let last_seq = flush_inner.last_truncated_seq.load(AtomicOrdering::SeqCst);
                     let current_seq = flush_inner.flush_seq.load(AtomicOrdering::SeqCst);
                     if current_seq > last_seq {
-                        let all_clear = (0..16).all(|s| flush_inner.frozen[s].lock().unwrap().is_none());
-                        if all_clear {
-                            if flush_inner.wal.write().truncate().is_ok() {
+                        let mut wal = flush_inner.wal.write();
+                        let all_mem_empty = (0..16).all(|s| flush_inner.memtable[s].read().is_empty());
+                        let all_frozen_empty = (0..16).all(|s| flush_inner.frozen[s].lock().unwrap().is_empty());
+                        if all_mem_empty && all_frozen_empty {
+                            if wal.truncate().is_ok() {
                                 flush_inner.last_truncated_seq.store(current_seq, AtomicOrdering::SeqCst);
                             }
                         }
@@ -1608,7 +1619,7 @@ impl LSMTree {
                         entry_count: 0,
                         table_type: mem.table_type,
                     };
-                    *self.inner.frozen[shard].lock().unwrap() = Some(Arc::new(frozen_mem));
+                    self.inner.frozen[shard].lock().unwrap().push_back(Arc::new(frozen_mem));
                 }
             }
             self.inner.flush_pending.store(true, AtomicOrdering::SeqCst);
@@ -1678,28 +1689,37 @@ impl LSMTree {
         };
 
         let mut wal_entry = BDBLogEntry::new(entry_type, key.clone(), stored_value.clone());
-        self.inner.wal.read().log(&mut wal_entry)?;
+        let should_notify = {
+            // Hold wal.read() across wal.log() and mem.put() (lock order: wal -> memtable -> frozen)
+            // so wal.write().truncate() can never drop an in-flight write's WAL record.
+            let wal = self.inner.wal.read();
+            self.inner.write_gen.fetch_add(1, AtomicOrdering::SeqCst);
+            wal.log(&mut wal_entry)?;
 
-        let shard = (key.first().cloned().unwrap_or(0) % 16) as usize;
-        let mut mem = self.inner.memtable[shard].write();
-        mem.put(key, stored_value, entry_type, 0);
+            let shard = (key.first().cloned().unwrap_or(0) % 16) as usize;
+            let mut mem = self.inner.memtable[shard].write();
+            mem.put(key, stored_value, entry_type, 0);
 
-        let power_save = self.inner.power_save_mode.load(AtomicOrdering::SeqCst);
-        let low_memory = self.inner.low_memory_mode.load(AtomicOrdering::SeqCst);
-        if mem.should_flush_tuned(power_save, low_memory) {
-            let frozen_entries = std::mem::take(&mut mem.entries);
-            mem.clear();
+            let power_save = self.inner.power_save_mode.load(AtomicOrdering::SeqCst);
+            let low_memory = self.inner.low_memory_mode.load(AtomicOrdering::SeqCst);
+            if mem.should_flush_tuned(power_save, low_memory) {
+                let frozen_entries = std::mem::take(&mut mem.entries);
+                mem.clear();
 
-            let frozen_mem = MemTable {
-                entries: frozen_entries,
-                max_size: mem.max_size,
-                current_size: 0,
-                entry_count: 0,
-                table_type: mem.table_type,
-            };
-            *self.inner.frozen[shard].lock().unwrap() = Some(Arc::new(frozen_mem));
-            drop(mem);
-
+                let frozen_mem = MemTable {
+                    entries: frozen_entries,
+                    max_size: mem.max_size,
+                    current_size: 0,
+                    entry_count: 0,
+                    table_type: mem.table_type,
+                };
+                self.inner.frozen[shard].lock().unwrap().push_back(Arc::new(frozen_mem));
+                true
+            } else {
+                false
+            }
+        };
+        if should_notify {
             self.inner.flush_pending.store(true, AtomicOrdering::SeqCst);
             self.inner.flush_state.1.notify_one();
         }
@@ -1712,28 +1732,35 @@ impl LSMTree {
 
         let value = delta.to_le_bytes().to_vec();
         let mut wal_entry = BDBLogEntry::new(EntryType::Increment, key.clone(), value.clone());
-        self.inner.wal.read().log(&mut wal_entry)?;
+        let should_notify = {
+            let wal = self.inner.wal.read();
+            self.inner.write_gen.fetch_add(1, AtomicOrdering::SeqCst);
+            wal.log(&mut wal_entry)?;
 
-        let shard = (key.first().cloned().unwrap_or(0) % 16) as usize;
-        let mut mem = self.inner.memtable[shard].write();
-        mem.put(key, value, EntryType::Increment, 0);
+            let shard = (key.first().cloned().unwrap_or(0) % 16) as usize;
+            let mut mem = self.inner.memtable[shard].write();
+            mem.put(key, value, EntryType::Increment, 0);
 
-        let power_save = self.inner.power_save_mode.load(AtomicOrdering::SeqCst);
-        let low_memory = self.inner.low_memory_mode.load(AtomicOrdering::SeqCst);
-        if mem.should_flush_tuned(power_save, low_memory) {
-            let frozen_entries = std::mem::take(&mut mem.entries);
-            mem.clear();
+            let power_save = self.inner.power_save_mode.load(AtomicOrdering::SeqCst);
+            let low_memory = self.inner.low_memory_mode.load(AtomicOrdering::SeqCst);
+            if mem.should_flush_tuned(power_save, low_memory) {
+                let frozen_entries = std::mem::take(&mut mem.entries);
+                mem.clear();
 
-            let frozen_mem = MemTable {
-                entries: frozen_entries,
-                max_size: mem.max_size,
-                current_size: 0,
-                entry_count: 0,
-                table_type: mem.table_type,
-            };
-            *self.inner.frozen[shard].lock().unwrap() = Some(Arc::new(frozen_mem));
-            drop(mem);
-
+                let frozen_mem = MemTable {
+                    entries: frozen_entries,
+                    max_size: mem.max_size,
+                    current_size: 0,
+                    entry_count: 0,
+                    table_type: mem.table_type,
+                };
+                self.inner.frozen[shard].lock().unwrap().push_back(Arc::new(frozen_mem));
+                true
+            } else {
+                false
+            }
+        };
+        if should_notify {
             self.inner.flush_pending.store(true, AtomicOrdering::SeqCst);
             self.inner.flush_state.1.notify_one();
         }
@@ -1767,28 +1794,35 @@ impl LSMTree {
         }
 
         let mut wal_entry = BDBLogEntry::with_ttl(entry_type, key.clone(), stored_value.clone(), expires_at);
-        self.inner.wal.read().log(&mut wal_entry)?;
+        let should_notify = {
+            let wal = self.inner.wal.read();
+            self.inner.write_gen.fetch_add(1, AtomicOrdering::SeqCst);
+            wal.log(&mut wal_entry)?;
 
-        let shard = (key.first().cloned().unwrap_or(0) % 16) as usize;
-        let mut mem = self.inner.memtable[shard].write();
-        mem.put(key, stored_value, entry_type, expires_at);
+            let shard = (key.first().cloned().unwrap_or(0) % 16) as usize;
+            let mut mem = self.inner.memtable[shard].write();
+            mem.put(key, stored_value, entry_type, expires_at);
 
-        let power_save = self.inner.power_save_mode.load(AtomicOrdering::SeqCst);
-        let low_memory = self.inner.low_memory_mode.load(AtomicOrdering::SeqCst);
-        if mem.should_flush_tuned(power_save, low_memory) {
-            let frozen_entries = std::mem::take(&mut mem.entries);
-            mem.clear();
+            let power_save = self.inner.power_save_mode.load(AtomicOrdering::SeqCst);
+            let low_memory = self.inner.low_memory_mode.load(AtomicOrdering::SeqCst);
+            if mem.should_flush_tuned(power_save, low_memory) {
+                let frozen_entries = std::mem::take(&mut mem.entries);
+                mem.clear();
 
-            let frozen_mem = MemTable {
-                entries: frozen_entries,
-                max_size: mem.max_size,
-                current_size: 0,
-                entry_count: 0,
-                table_type: mem.table_type,
-            };
-            *self.inner.frozen[shard].lock().unwrap() = Some(Arc::new(frozen_mem));
-            drop(mem);
-
+                let frozen_mem = MemTable {
+                    entries: frozen_entries,
+                    max_size: mem.max_size,
+                    current_size: 0,
+                    entry_count: 0,
+                    table_type: mem.table_type,
+                };
+                self.inner.frozen[shard].lock().unwrap().push_back(Arc::new(frozen_mem));
+                true
+            } else {
+                false
+            }
+        };
+        if should_notify {
             self.inner.flush_pending.store(true, AtomicOrdering::SeqCst);
             self.inner.flush_state.1.notify_one();
         }
@@ -1818,35 +1852,37 @@ impl LSMTree {
             }
         }
 
-        let wal = self.inner.wal.write();
-        wal.log(&mut BDBLogEntry::new(EntryType::BatchStart, Vec::new(), Vec::new()))?;
-        for (k, v, t) in &batch.entries {
-            wal.log(&mut BDBLogEntry::new(*t, k.clone(), v.clone()))?;
-        }
-        wal.log(&mut BDBLogEntry::new(EntryType::BatchEnd, Vec::new(), Vec::new()))?;
-        drop(wal);
-
-        let power_save = self.inner.power_save_mode.load(AtomicOrdering::SeqCst);
-        let low_memory = self.inner.low_memory_mode.load(AtomicOrdering::SeqCst);
         let mut flush_shards: Vec<usize> = Vec::new();
-        for (k, v, t) in batch.entries {
-            let shard = (k.first().cloned().unwrap_or(0) % 16) as usize;
-            let mut mem = self.inner.memtable[shard].write();
-            mem.put(k, v, t, 0);
-            if mem.should_flush_tuned(power_save, low_memory) {
-                let frozen_entries = std::mem::take(&mut mem.entries);
-                mem.clear();
+        {
+            let wal = self.inner.wal.write();
+            self.inner.write_gen.fetch_add(1, AtomicOrdering::SeqCst);
+            wal.log(&mut BDBLogEntry::new(EntryType::BatchStart, Vec::new(), Vec::new()))?;
+            for (k, v, t) in &batch.entries {
+                wal.log(&mut BDBLogEntry::new(*t, k.clone(), v.clone()))?;
+            }
+            wal.log(&mut BDBLogEntry::new(EntryType::BatchEnd, Vec::new(), Vec::new()))?;
 
-                let frozen_mem = MemTable {
-                    entries: frozen_entries,
-                    max_size: mem.max_size,
-                    current_size: 0,
-                    entry_count: 0,
-                    table_type: mem.table_type,
-                };
-                *self.inner.frozen[shard].lock().unwrap() = Some(Arc::new(frozen_mem));
-                drop(mem);
-                flush_shards.push(shard);
+            let power_save = self.inner.power_save_mode.load(AtomicOrdering::SeqCst);
+            let low_memory = self.inner.low_memory_mode.load(AtomicOrdering::SeqCst);
+            for (k, v, t) in batch.entries {
+                let shard = (k.first().cloned().unwrap_or(0) % 16) as usize;
+                let mut mem = self.inner.memtable[shard].write();
+                mem.put(k, v, t, 0);
+                if mem.should_flush_tuned(power_save, low_memory) {
+                    let frozen_entries = std::mem::take(&mut mem.entries);
+                    mem.clear();
+
+                    let frozen_mem = MemTable {
+                        entries: frozen_entries,
+                        max_size: mem.max_size,
+                        current_size: 0,
+                        entry_count: 0,
+                        table_type: mem.table_type,
+                    };
+                    self.inner.frozen[shard].lock().unwrap().push_back(Arc::new(frozen_mem));
+                    drop(mem);
+                    flush_shards.push(shard);
+                }
             }
         }
 
@@ -1864,6 +1900,9 @@ impl LSMTree {
 
         for shard in &self.inner.memtable {
             shard.write().clear();
+        }
+        for frozen_slot in &self.inner.frozen {
+            frozen_slot.lock().unwrap().clear();
         }
 
         let mut levels = Vec::new();
@@ -1916,30 +1955,37 @@ impl LSMTree {
     }
 
     pub fn delete(&self, key: Vec<u8>) -> io::Result<()> {
-        let now_time = std::time::SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        let now_time = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         self.inner.last_active_time.store(now_time, AtomicOrdering::Relaxed);
 
         let mut wal_entry = BDBLogEntry::new(EntryType::Delete, key.clone(), Vec::new());
-        self.inner.wal.read().log(&mut wal_entry)?;
+        let should_notify = {
+            let wal = self.inner.wal.read();
+            self.inner.write_gen.fetch_add(1, AtomicOrdering::SeqCst);
+            wal.log(&mut wal_entry)?;
 
-        let shard = (key.first().cloned().unwrap_or(0) % 16) as usize;
-        let mut mem = self.inner.memtable[shard].write();
-        mem.put(key, Vec::new(), EntryType::Delete, 0);
+            let shard = (key.first().cloned().unwrap_or(0) % 16) as usize;
+            let mut mem = self.inner.memtable[shard].write();
+            mem.put(key, Vec::new(), EntryType::Delete, 0);
 
-        if mem.should_flush() {
-            let frozen_entries = std::mem::take(&mut mem.entries);
-            mem.clear();
+            if mem.should_flush() {
+                let frozen_entries = std::mem::take(&mut mem.entries);
+                mem.clear();
 
-            let frozen_mem = MemTable {
-                entries: frozen_entries,
-                max_size: mem.max_size,
-                current_size: 0,
-                entry_count: 0,
-                table_type: mem.table_type,
-            };
-            *self.inner.frozen[shard].lock().unwrap() = Some(Arc::new(frozen_mem));
-            drop(mem);
-
+                let frozen_mem = MemTable {
+                    entries: frozen_entries,
+                    max_size: mem.max_size,
+                    current_size: 0,
+                    entry_count: 0,
+                    table_type: mem.table_type,
+                };
+                self.inner.frozen[shard].lock().unwrap().push_back(Arc::new(frozen_mem));
+                true
+            } else {
+                false
+            }
+        };
+        if should_notify {
             self.inner.flush_pending.store(true, AtomicOrdering::SeqCst);
             self.inner.flush_state.1.notify_one();
         }
@@ -1966,15 +2012,17 @@ impl LSMTree {
             });
         }
 
-        // 2. Frozen memtable buffers (older than the active memtables,
-        // newer than any SSTable). Entries are cloned under the lock and
-        // the lock is then dropped; if the flush thread wins the race and
-        // turns them into an SSTable first, MergeIterator dedupes by key.
-        for (i, frozen_slot) in self.inner.frozen.iter().enumerate() {
-            let frozen_entries: Vec<KVEntry> = {
+        // 2. Frozen memtable queues (older than the active memtables,
+        // newer than any SSTable). Iterated back-to-front (newest to oldest)
+        // so newer frozen buffers receive smaller source_ids and win ties.
+        let mut source_id = 16;
+        for frozen_slot in &self.inner.frozen {
+            let frozen_batches: Vec<Vec<KVEntry>> = {
                 let guard = frozen_slot.lock().unwrap();
-                match guard.as_ref() {
-                    Some(mem) => {
+                guard
+                    .iter()
+                    .rev()
+                    .map(|mem| {
                         if prefix.is_empty() {
                             mem.entries.values().cloned().collect()
                         } else {
@@ -1984,22 +2032,23 @@ impl LSMTree {
                                 .map(|(_, v)| v.clone())
                                 .collect()
                         }
-                    }
-                    None => Vec::new(),
-                }
+                    })
+                    .collect()
             };
-            if !frozen_entries.is_empty() {
-                iters.push(SourceIterator {
-                    iter: Box::new(frozen_entries.into_iter().map(Ok)),
-                    source_id: 16 + i,
-                });
+            for frozen_entries in frozen_batches {
+                if !frozen_entries.is_empty() {
+                    iters.push(SourceIterator {
+                        iter: Box::new(frozen_entries.into_iter().map(Ok)),
+                        source_id,
+                    });
+                    source_id += 1;
+                }
             }
         }
 
         // 3. SSTable Iterators (newest first, matching scan_with_predicate:
         // within a level the last-pushed table is newest, and the smaller
         // source_id wins HeapNode same-key/same-timestamp ties)
-        let mut source_id = 32;
         for level in &self.inner.levels {
             let sstables = level.read();
             for sstable in sstables.iter().rev() {
@@ -2063,15 +2112,17 @@ impl LSMTree {
             }
         }
 
-        // 1b. Frozen memtables (older than active memtables, newer than
-        // SSTables). Entries are cloned first so the frozen lock is not
-        // held across predicate/blob resolution below. First/newest wins:
-        // keys already present from the active memtables are skipped.
+        // 1b. Frozen memtable queues (older than active memtables, newer than
+        // SSTables). Iterated back-to-front (newest to oldest) and cloned first
+        // so the frozen lock is not held across predicate/blob resolution below.
+        // First/newest wins: keys already present are skipped.
         for frozen_slot in &self.inner.frozen {
-            let frozen_entries: Vec<(Vec<u8>, KVEntry)> = {
+            let frozen_batches: Vec<Vec<(Vec<u8>, KVEntry)>> = {
                 let guard = frozen_slot.lock().unwrap();
-                match guard.as_ref() {
-                    Some(mem) => {
+                guard
+                    .iter()
+                    .rev()
+                    .map(|mem| {
                         if prefix.is_empty() {
                             mem.entries.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
                         } else {
@@ -2081,33 +2132,34 @@ impl LSMTree {
                                 .map(|(k, v)| (k.clone(), v.clone()))
                                 .collect()
                         }
-                    }
-                    None => Vec::new(),
-                }
+                    })
+                    .collect()
             };
 
-            for (key, entry) in &frozen_entries {
-                if results.contains_key(key) {
-                    continue;
-                }
-                let mut deref_entry = entry.clone();
-                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-                if deref_entry.expires_at > 0 && deref_entry.expires_at < now {
-                    results.insert(key.clone(), None);
-                    continue;
-                }
-                if deref_entry.entry_type == EntryType::BlobIndex && !deref_entry.deleted {
-                    if let Some(ptr) = BlobPointer::decode(&deref_entry.value) {
-                        if let Ok(val) = self.inner.blob_log.get(&ptr) {
-                            deref_entry.value = val;
+            for frozen_entries in &frozen_batches {
+                for (key, entry) in frozen_entries {
+                    if results.contains_key(key) {
+                        continue;
+                    }
+                    let mut deref_entry = entry.clone();
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+                    if deref_entry.expires_at > 0 && deref_entry.expires_at < now {
+                        results.insert(key.clone(), None);
+                        continue;
+                    }
+                    if deref_entry.entry_type == EntryType::BlobIndex && !deref_entry.deleted {
+                        if let Some(ptr) = BlobPointer::decode(&deref_entry.value) {
+                            if let Ok(val) = self.inner.blob_log.get(&ptr) {
+                                deref_entry.value = val;
+                            }
                         }
                     }
-                }
 
-                if !deref_entry.deleted && predicate(&deref_entry) {
-                    results.insert(key.clone(), Some(deref_entry));
-                } else {
-                    results.insert(key.clone(), None);
+                    if !deref_entry.deleted && predicate(&deref_entry) {
+                        results.insert(key.clone(), Some(deref_entry));
+                    } else {
+                        results.insert(key.clone(), None);
+                    }
                 }
             }
         }
@@ -2168,109 +2220,76 @@ impl LSMTree {
         let _flush_guard = self.inner.flush_lock.lock().unwrap();
         let mut flushed_any = false;
 
-        // 1. Flush any pre-existing frozen buffers while keeping them visible
-        // until the new L0 SSTable is published.
-        let mut pre_frozen: Vec<(usize, Arc<MemTable>)> = Vec::new();
-        let mut pre_entries: BTreeMap<Vec<u8>, KVEntry> = BTreeMap::new();
-        for shard in 0..16 {
-            let frozen = self.inner.frozen[shard].lock().unwrap().clone();
-            if let Some(mem) = frozen {
-                if mem.is_empty() {
-                    let mut slot = self.inner.frozen[shard].lock().unwrap();
-                    if slot.as_ref().map_or(false, |cur| Arc::ptr_eq(cur, &mem)) {
-                        *slot = None;
-                    }
-                    continue;
-                }
-                for (k, v) in &mem.entries {
-                    pre_entries.insert(k.clone(), v.clone());
-                }
-                pre_frozen.push((shard, mem));
-            }
-        }
-
-        if !pre_entries.is_empty() {
-            let sstable = Arc::new(SSTable::create(
-                0,
-                &pre_entries,
-                &self.inner.base_path,
-                self.inner.table_type,
-                None,
-                self.inner.config.lsm_tree.verify_checksums,
-            )?);
-            {
-                let mut l0 = self.inner.levels[0].write();
-                l0.push(sstable);
-            }
-            for (shard, mem) in pre_frozen {
-                let mut slot = self.inner.frozen[shard].lock().unwrap();
-                if slot.as_ref().map_or(false, |cur| Arc::ptr_eq(cur, &mem)) {
-                    *slot = None;
-                }
-            }
-            flushed_any = true;
-        }
-
-        // 2. Move active memtable shards into frozen buffers (keeping them visible
-        // to concurrent readers while SSTable::create runs), then publish to L0
-        // before clearing frozen slots.
-        let mut active_frozen: Vec<(usize, Arc<MemTable>)> = Vec::new();
-        let mut active_entries: BTreeMap<Vec<u8>, KVEntry> = BTreeMap::new();
+        // 1. Move any active memtable entries onto the back of their shard's
+        // frozen queue (preserving FIFO order without lossy merging that could
+        // clobber EntryType::Increment deltas), then snapshot all queued frozen
+        // memtables per shard.
+        let mut pending_per_shard: [VecDeque<Arc<MemTable>>; 16] =
+            std::array::from_fn(|_| VecDeque::new());
         for shard in 0..16 {
             let mut mem = self.inner.memtable[shard].write();
+            let mut queue = self.inner.frozen[shard].lock().unwrap();
             if !mem.is_empty() {
                 let entries = std::mem::take(&mut mem.entries);
                 let max_size = mem.max_size;
                 let table_type = mem.table_type;
                 mem.clear();
 
-                let mut slot = self.inner.frozen[shard].lock().unwrap();
-                let combined_entries = if let Some(existing) = slot.as_ref() {
-                    let mut merged = existing.entries.clone();
-                    for (k, v) in entries {
-                        merged.insert(k, v);
-                    }
-                    merged
-                } else {
-                    entries
-                };
-
-                for (k, v) in &combined_entries {
-                    active_entries.insert(k.clone(), v.clone());
-                }
-
                 let frozen_mem = Arc::new(MemTable {
-                    entries: combined_entries,
+                    entries,
                     max_size,
                     current_size: 0,
                     entry_count: 0,
                     table_type,
                 });
-                *slot = Some(Arc::clone(&frozen_mem));
-                active_frozen.push((shard, frozen_mem));
+                queue.push_back(frozen_mem);
             }
+            queue.retain(|m| !m.is_empty());
+            pending_per_shard[shard] = queue.clone();
         }
+        let post_drain_gen = self.inner.write_gen.load(AtomicOrdering::SeqCst);
 
-        if !active_entries.is_empty() {
-            let sstable = Arc::new(SSTable::create(
-                0,
-                &active_entries,
-                &self.inner.base_path,
-                self.inner.table_type,
-                None,
-                self.inner.config.lsm_tree.verify_checksums,
-            )?);
-            {
-                let mut l0 = self.inner.levels[0].write();
-                l0.push(sstable);
-            }
-            for (shard, mem) in active_frozen {
-                let mut slot = self.inner.frozen[shard].lock().unwrap();
-                if slot.as_ref().map_or(false, |cur| Arc::ptr_eq(cur, &mem)) {
-                    *slot = None;
+        // 2. Flush snapshotted frozen queues in FIFO waves (front = oldest first).
+        // Each wave combines at most one MemTable per shard (keys across shards
+        // are disjoint), so back-to-back freezes on the same shard are flushed
+        // oldest-to-newest into distinct L0 SSTables without overwriting deltas.
+        loop {
+            let mut wave_mems: Vec<(usize, Arc<MemTable>)> = Vec::new();
+            let mut wave_entries: BTreeMap<Vec<u8>, KVEntry> = BTreeMap::new();
+            for shard in 0..16 {
+                if let Some(mem) = pending_per_shard[shard].pop_front() {
+                    for (k, v) in &mem.entries {
+                        wave_entries.insert(k.clone(), v.clone());
+                    }
+                    wave_mems.push((shard, mem));
                 }
             }
-            flushed_any = true;
+            if wave_mems.is_empty() {
+                break;
+            }
+            if !wave_entries.is_empty() {
+                let sstable = Arc::new(SSTable::create(
+                    0,
+                    &wave_entries,
+                    &self.inner.base_path,
+                    self.inner.table_type,
+                    None,
+                    self.inner.config.lsm_tree.verify_checksums,
+                )?);
+                {
+                    // Atomically publish to L0 and remove flushed MemTables from
+                    // frozen[shard] (lock order: flush_lock -> levels[0] -> frozen[shard]).
+                    let mut l0 = self.inner.levels[0].write();
+                    l0.push(sstable);
+                    for (shard, mem) in wave_mems {
+                        let mut queue = self.inner.frozen[shard].lock().unwrap();
+                        if let Some(pos) = queue.iter().position(|cur| Arc::ptr_eq(cur, &mem)) {
+                            queue.remove(pos);
+                        }
+                    }
+                }
+                flushed_any = true;
+            }
         }
 
         if !flushed_any {
@@ -2280,8 +2299,18 @@ impl LSMTree {
         // Trigger cascading compaction starting from Level 0
         self.inner.clone().trigger_compaction(0);
 
-        // Truncate WAL after successful flush
-        self.inner.wal.write().truncate()?;
+        // Truncate WAL only if no concurrent writes arrived after draining and
+        // every active memtable shard and frozen queue is confirmed empty while
+        // holding wal.write() (lock order: flush_lock -> wal -> memtable -> frozen).
+        {
+            let mut wal = self.inner.wal.write();
+            let gen_unchanged = self.inner.write_gen.load(AtomicOrdering::SeqCst) == post_drain_gen;
+            let all_mem_empty = (0..16).all(|s| self.inner.memtable[s].read().is_empty());
+            let all_frozen_empty = (0..16).all(|s| self.inner.frozen[s].lock().unwrap().is_empty());
+            if gen_unchanged && all_mem_empty && all_frozen_empty {
+                wal.truncate()?;
+            }
+        }
 
         Ok(())
     }
@@ -2449,32 +2478,75 @@ impl LSMTreeInner {
         let mut has_increments = false;
         let mut newest_entry: Option<KVEntry> = None;
 
-        // 1. MemTable
+        // 1. MemTable, Frozen queue, and Level 0 under strict lock ordering:
+        //    memtable[shard].read() -> levels[0].read() -> frozen[shard].lock()
+        // Holding memtable[shard].read() across the frozen read and levels[0].read()
+        // across both the frozen read and the L0 scan ensures a concurrent freeze or
+        // flush publication can never cause an Increment to be observed twice.
         let shard = (key.first().cloned().unwrap_or(0) % 16) as usize;
-        if let Some(entry_ref) = self.memtable[shard].read().get(key) {
-            let entry = entry_ref.clone();
-            if entry.entry_type == EntryType::Increment {
-                has_increments = true;
-                if entry.value.len() == 8 {
-                    let mut arr = [0u8; 8];
-                    arr.copy_from_slice(&entry.value);
-                    delta_sum = delta_sum.wrapping_add(i64::from_le_bytes(arr));
-                }
-                if newest_entry.is_none() {
-                    newest_entry = Some(entry.clone());
-                }
-            } else {
-                return Some(entry);
-            }
-        }
-
-        // 1b. Frozen memtable buffer for this shard (older than the active
-        // memtable, newer than any SSTable)
         {
-            let frozen_guard = self.frozen[shard].lock().unwrap();
-            if let Some(frozen_mem) = frozen_guard.as_ref() {
-                if let Some(entry_ref) = frozen_mem.get(key) {
-                    let entry = entry_ref.clone();
+            let mem_guard = self.memtable[shard].read();
+            if let Some(entry_ref) = mem_guard.get(key) {
+                let entry = entry_ref.clone();
+                if entry.entry_type == EntryType::Increment {
+                    has_increments = true;
+                    if entry.value.len() == 8 {
+                        let mut arr = [0u8; 8];
+                        arr.copy_from_slice(&entry.value);
+                        delta_sum = delta_sum.wrapping_add(i64::from_le_bytes(arr));
+                    }
+                    if newest_entry.is_none() {
+                        newest_entry = Some(entry.clone());
+                    }
+                } else {
+                    return Some(entry);
+                }
+            }
+
+            let l0_guard = self.levels[0].read();
+
+            // 1b. Frozen memtable queue for this shard (back-to-front: newest to oldest)
+            {
+                let frozen_guard = self.frozen[shard].lock().unwrap();
+                for frozen_mem in frozen_guard.iter().rev() {
+                    if let Some(entry_ref) = frozen_mem.get(key) {
+                        let entry = entry_ref.clone();
+                        if entry.entry_type == EntryType::Increment {
+                            has_increments = true;
+                            if entry.value.len() == 8 {
+                                let mut arr = [0u8; 8];
+                                arr.copy_from_slice(&entry.value);
+                                delta_sum = delta_sum.wrapping_add(i64::from_le_bytes(arr));
+                            }
+                            if newest_entry.is_none() {
+                                newest_entry = Some(entry.clone());
+                            }
+                        } else if has_increments {
+                            let mut final_entry = newest_entry.clone().unwrap();
+                            let base_val = if entry.value.len() == 8 {
+                                let mut arr = [0u8; 8];
+                                arr.copy_from_slice(&entry.value);
+                                i64::from_le_bytes(arr)
+                            } else {
+                                0
+                            };
+                            let sum = base_val.wrapping_add(delta_sum);
+                            final_entry.value = sum.to_le_bytes().to_vec();
+                            final_entry.entry_type = EntryType::Insert;
+                            final_entry.deleted = false;
+                            return Some(final_entry);
+                        } else {
+                            return Some(entry);
+                        }
+                    }
+                }
+            }
+
+            drop(mem_guard);
+
+            // 2a. Level 0 (scanned under the same l0_guard held during frozen read)
+            for sstable in l0_guard.iter().rev() {
+                if let Some(entry) = sstable.get(key) {
                     if entry.entry_type == EntryType::Increment {
                         has_increments = true;
                         if entry.value.len() == 8 {
@@ -2486,7 +2558,7 @@ impl LSMTreeInner {
                             newest_entry = Some(entry.clone());
                         }
                     } else if has_increments {
-                        let mut final_entry = newest_entry.clone().unwrap();
+                        let mut final_entry = newest_entry.unwrap();
                         let base_val = if entry.value.len() == 8 {
                             let mut arr = [0u8; 8];
                             arr.copy_from_slice(&entry.value);
@@ -2506,8 +2578,8 @@ impl LSMTreeInner {
             }
         }
 
-        // 2. Levels (0 to 9)
-        for level in &self.levels {
+        // 2b. Levels (1 to 9)
+        for level in self.levels.iter().skip(1) {
             let sstables = level.read();
             for sstable in sstables.iter().rev() {
                 if let Some(entry) = sstable.get(key) {
@@ -2559,12 +2631,12 @@ impl LSMTreeInner {
 
     fn apply_batch_direct(&self, batch: Batch, entry_type: EntryType) -> io::Result<()> {
         let wal = self.wal.write();
+        self.write_gen.fetch_add(1, AtomicOrdering::SeqCst);
         wal.log(&mut BDBLogEntry::new(EntryType::BatchStart, Vec::new(), Vec::new()))?;
         for (k, v, _t) in &batch.entries {
             wal.log(&mut BDBLogEntry::new(entry_type, k.clone(), v.clone()))?;
         }
         wal.log(&mut BDBLogEntry::new(EntryType::BatchEnd, Vec::new(), Vec::new()))?;
-        drop(wal);
 
         for (k, v, _t) in batch.entries {
             let shard = (k.first().cloned().unwrap_or(0) % 16) as usize;
@@ -2873,7 +2945,7 @@ mod tests {
             let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while std::time::Instant::now() < deadline {
                 let has_sst = tree.inner.levels.iter().any(|l| !l.read().is_empty());
-                let all_frozen_clear = (0..16).all(|s| tree.inner.frozen[s].lock().unwrap().is_none());
+                let all_frozen_clear = (0..16).all(|s| tree.inner.frozen[s].lock().unwrap().is_empty());
                 if has_sst && all_frozen_clear {
                     break;
                 }
@@ -2896,6 +2968,332 @@ mod tests {
                 tree.inner.levels.iter().any(|l| !l.read().is_empty()),
                 "background flush thread should have published at least one SSTable"
             );
+
+            drop(tree);
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn multiple_back_to_back_freezes_preserve_all_data_and_ordering() {
+        let dir = make_temp_dir("multi_freeze_queue");
+        let tree = LSMTree::new(
+            &dir,
+            TableType::LocalStore,
+            64 * 1024,
+            crate::core::config::ZawraDBConfig::default(),
+        )
+        .unwrap();
+
+        // Hold flush_lock so the background flush thread cannot drain frozen[0]
+        // while we queue multiple back-to-back freezes on shard 0.
+        let flush_guard = tree.inner.flush_lock.lock().unwrap();
+
+        // Freeze 1 (oldest) on shard 0
+        let k1 = vec![0u8, b'_', b'k', b'1'];
+        let k_shared = vec![0u8, b'_', b's', b'h'];
+        tree.put(k1.clone(), b"v1_only".to_vec()).unwrap();
+        tree.put(k_shared.clone(), b"old_val".to_vec()).unwrap();
+        tree.set_low_memory_mode(true);
+        tree.set_low_memory_mode(false);
+
+        // Freeze 2 (middle) on shard 0
+        let k2 = vec![0u8, b'_', b'k', b'2'];
+        tree.put(k2.clone(), b"v2_only".to_vec()).unwrap();
+        tree.put(k_shared.clone(), b"mid_val".to_vec()).unwrap();
+        tree.set_low_memory_mode(true);
+        tree.set_low_memory_mode(false);
+
+        // Freeze 3 (newest) on shard 0
+        let k3 = vec![0u8, b'_', b'k', b'3'];
+        tree.put(k3.clone(), b"v3_only".to_vec()).unwrap();
+        tree.put(k_shared.clone(), b"new_val".to_vec()).unwrap();
+        tree.set_low_memory_mode(true);
+        tree.set_low_memory_mode(false);
+
+        assert_eq!(
+            tree.inner.frozen[0].lock().unwrap().len(),
+            3,
+            "all 3 back-to-back freezes on shard 0 must be queued"
+        );
+
+        // Verify point reads (get) see all distinct keys and the newest shared value
+        assert_eq!(tree.get(&k1).unwrap().value, b"v1_only");
+        assert_eq!(tree.get(&k2).unwrap().value, b"v2_only");
+        assert_eq!(tree.get(&k3).unwrap().value, b"v3_only");
+        assert_eq!(tree.get(&k_shared).unwrap().value, b"new_val");
+
+        // Verify scan_with_predicate sees all 4 keys with newest value for k_shared
+        let scanned = tree.scan_prefix(&[0u8]);
+        assert_eq!(scanned.len(), 4);
+        assert_eq!(
+            scanned.iter().find(|e| e.key == k_shared).unwrap().value,
+            b"new_val"
+        );
+
+        // Verify streaming_iter sees all 4 keys with newest value for k_shared
+        let streamed: Vec<KVEntry> = tree
+            .streaming_iter(&[0u8])
+            .map(|r| r.unwrap())
+            .collect();
+        assert_eq!(streamed.len(), 4);
+        assert_eq!(
+            streamed.iter().find(|e| e.key == k_shared).unwrap().value,
+            b"new_val"
+        );
+
+        // Release flush_lock and explicitly flush FIFO to L0
+        drop(flush_guard);
+        tree.flush().unwrap();
+
+        assert!(tree.inner.frozen[0].lock().unwrap().is_empty());
+        assert_eq!(tree.get(&k1).unwrap().value, b"v1_only");
+        assert_eq!(tree.get(&k2).unwrap().value, b"v2_only");
+        assert_eq!(tree.get(&k3).unwrap().value, b"v3_only");
+        assert_eq!(tree.get(&k_shared).unwrap().value, b"new_val");
+
+        drop(tree);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn increment_deltas_preserved_across_freeze_and_flush_without_double_counting() {
+        let dir = make_temp_dir("increment_freeze_flush");
+        let tree = Arc::new(
+            LSMTree::new(
+                &dir,
+                TableType::LocalStore,
+                64 * 1024,
+                crate::core::config::ZawraDBConfig::default(),
+            )
+            .unwrap(),
+        );
+
+        let key = vec![3u8, b'_', b'c', b't', b'r'];
+        let read_i64 = |t: &LSMTree| -> i64 {
+            let entry = t.get(&key).expect("counter key must exist");
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&entry.value);
+            i64::from_le_bytes(arr)
+        };
+
+        // Part 1: Deterministic multi-freeze + active memtable flush preserves all deltas
+        {
+            let flush_guard = tree.inner.flush_lock.lock().unwrap();
+            tree.put(key.clone(), 100i64.to_le_bytes().to_vec()).unwrap();
+            tree.set_low_memory_mode(true);
+            tree.set_low_memory_mode(false);
+
+            tree.increment(key.clone(), 10).unwrap();
+            tree.set_low_memory_mode(true);
+            tree.set_low_memory_mode(false);
+
+            tree.increment(key.clone(), 25).unwrap();
+            // Keep +25 in active memtable while frozen queue holds [base=100, +10]
+            assert_eq!(read_i64(&tree), 135);
+            drop(flush_guard);
+
+            tree.flush().unwrap();
+            assert_eq!(
+                read_i64(&tree),
+                135,
+                "flush must preserve all Increment deltas across frozen queue and active memtable"
+            );
+        }
+
+        // Part 2: Concurrent reader must never observe double-counted or decreased totals
+        let applied = Arc::new(AtomicU64::new(135));
+        let stop = Arc::new(AtomicBool::new(false));
+        let anomalies = Arc::new(AtomicUsize::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
+
+        let r_tree = Arc::clone(&tree);
+        let r_key = key.clone();
+        let r_applied = Arc::clone(&applied);
+        let r_stop = Arc::clone(&stop);
+        let r_anomalies = Arc::clone(&anomalies);
+        let r_reads = Arc::clone(&reads);
+
+        let reader = std::thread::spawn(move || {
+            let mut prev: i64 = 135;
+            while !r_stop.load(AtomicOrdering::Relaxed) {
+                let upper = r_applied.load(AtomicOrdering::SeqCst) as i64;
+                if let Some(entry) = r_tree.get(&r_key) {
+                    if entry.value.len() == 8 {
+                        let mut arr = [0u8; 8];
+                        arr.copy_from_slice(&entry.value);
+                        let val = i64::from_le_bytes(arr);
+                        let post_upper = r_applied.load(AtomicOrdering::SeqCst) as i64;
+                        if val < prev || val > post_upper {
+                            r_anomalies.fetch_add(1, AtomicOrdering::Relaxed);
+                        }
+                        if val > prev {
+                            prev = val;
+                        }
+                    } else {
+                        r_anomalies.fetch_add(1, AtomicOrdering::Relaxed);
+                    }
+                } else {
+                    r_anomalies.fetch_add(1, AtomicOrdering::Relaxed);
+                }
+                let _ = upper;
+                r_reads.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        });
+
+        // Wait until the reader thread has started executing reads.
+        while reads.load(AtomicOrdering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+
+        for i in 0..40 {
+            applied.fetch_add(1, AtomicOrdering::SeqCst);
+            tree.increment(key.clone(), 1).unwrap();
+            if i % 4 == 0 {
+                tree.set_low_memory_mode(true);
+                tree.set_low_memory_mode(false);
+            }
+            if i % 8 == 0 {
+                tree.flush().unwrap();
+            }
+        }
+        tree.flush().unwrap();
+
+        stop.store(true, AtomicOrdering::Relaxed);
+        reader.join().unwrap();
+
+        assert!(reads.load(AtomicOrdering::Relaxed) > 0);
+        assert_eq!(
+            anomalies.load(AtomicOrdering::Relaxed),
+            0,
+            "concurrent reader observed double-counted, missing, or regressed Increment value"
+        );
+        assert_eq!(read_i64(&tree), 175);
+
+        drop(tree);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_preserved_when_concurrent_write_arrives_during_flush() {
+        // Part 1: Quiet flush truncates WAL cleanly when all memtables and frozen queues are empty.
+        {
+            let dir = make_temp_dir("wal_quiet_flush");
+            let tree = LSMTree::new(
+                &dir,
+                TableType::LocalStore,
+                64 * 1024,
+                crate::core::config::ZawraDBConfig::default(),
+            )
+            .unwrap();
+
+            tree.put(vec![1u8, b'a'], b"val_a".to_vec()).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(
+                !tree.inner.wal.read().read_all().unwrap().is_empty(),
+                "WAL should contain the written entry before flush"
+            );
+            tree.flush().unwrap();
+            assert!(
+                tree.inner.wal.read().read_all().unwrap().is_empty(),
+                "quiet flush should truncate WAL when no concurrent writes exist"
+            );
+
+            drop(tree);
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Part 2: Concurrent writes racing with flush() must never have their WAL
+        // records truncated while still resident only in memtable/frozen.
+        {
+            let dir = make_temp_dir("wal_concurrent_flush");
+            let tree = Arc::new(
+                LSMTree::new(
+                    &dir,
+                    TableType::LocalStore,
+                    64 * 1024,
+                    crate::core::config::ZawraDBConfig::default(),
+                )
+                .unwrap(),
+            );
+
+            // Seed shard 1 with data so flush() has real SSTable work to perform.
+            for i in 0u32..32 {
+                let mut k = vec![1u8];
+                k.extend_from_slice(format!("_seed_{:03}", i).as_bytes());
+                tree.put(k, vec![b's'; 256]).unwrap();
+            }
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let started = Arc::new(AtomicBool::new(false));
+            let w_tree = Arc::clone(&tree);
+            let w_stop = Arc::clone(&stop);
+            let w_started = Arc::clone(&started);
+
+            let writer = std::thread::spawn(move || {
+                let mut idx = 0u32;
+                while !w_stop.load(AtomicOrdering::Relaxed) {
+                    let mut k = vec![(idx % 16) as u8];
+                    k.extend_from_slice(format!("_cw_{:05}", idx).as_bytes());
+                    w_tree.put(k, vec![b'w'; 64]).unwrap();
+                    if idx == 0 {
+                        w_started.store(true, AtomicOrdering::Release);
+                    }
+                    idx += 1;
+                }
+                idx
+            });
+
+            while !started.load(AtomicOrdering::Acquire) {
+                std::thread::yield_now();
+            }
+
+            // Flush while the writer thread is continuously writing; flush() must
+            // observe the concurrent writes (write_gen / non-empty shards) and skip
+            // WAL truncation so no unflushed write's WAL record is ever dropped.
+            tree.flush().unwrap();
+
+            stop.store(true, AtomicOrdering::Relaxed);
+            let written_count = writer.join().unwrap();
+            assert!(written_count > 0);
+
+            // Allow WAL writer thread to drain buffered channel items to disk.
+            std::thread::sleep(Duration::from_millis(30));
+
+            // Collect every key currently in memtable or frozen (not yet flushed to SSTables).
+            let mut unflushed_keys: HashSet<Vec<u8>> = HashSet::new();
+            for s in 0..16 {
+                for k in tree.inner.memtable[s].read().entries.keys() {
+                    unflushed_keys.insert(k.clone());
+                }
+                for fm in tree.inner.frozen[s].lock().unwrap().iter() {
+                    for k in fm.entries.keys() {
+                        unflushed_keys.insert(k.clone());
+                    }
+                }
+            }
+
+            assert!(
+                !unflushed_keys.is_empty(),
+                "expected at least one concurrent write to remain unflushed after stopping writer"
+            );
+
+            let wal_keys: HashSet<Vec<u8>> = tree
+                .inner
+                .wal
+                .read()
+                .read_all()
+                .unwrap()
+                .into_iter()
+                .map(|e| e.key)
+                .collect();
+            for k in &unflushed_keys {
+                assert!(
+                    wal_keys.contains(k),
+                    "unflushed key {:?} was missing from WAL after concurrent flush",
+                    k
+                );
+            }
 
             drop(tree);
             let _ = fs::remove_dir_all(&dir);
