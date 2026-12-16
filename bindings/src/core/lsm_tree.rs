@@ -704,6 +704,68 @@ pub fn extract_prefix(key: &[u8]) -> &[u8] {
     }
 }
 
+/// Monotonic SSTable sequence shared by every `SSTable::create` caller.
+/// Floored at wall-clock nanos on each allocation (so sequences stay
+/// monotonic across restarts even without a seeding scan) and bumped at
+/// startup in `LSMTree::new_internal` past the largest sequence/timestamp
+/// found in existing filenames (so a rolled-back clock cannot regress it).
+static NEXT_SSTABLE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn alloc_sstable_seq() -> u64 {
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let now_nanos = u64::try_from(now_nanos).unwrap_or(u64::MAX);
+    NEXT_SSTABLE_SEQ.fetch_max(now_nanos, AtomicOrdering::SeqCst);
+    NEXT_SSTABLE_SEQ.fetch_add(1, AtomicOrdering::SeqCst)
+}
+
+/// Chronology parsed from an SSTable filename.
+/// New format `{prefix}_{level}_{millis}_{seq:020}.sst`: `sort_key_nanos`
+/// is the monotonic seq itself (seqs are nanos-floored, so this shares
+/// the nanos timeline with legacy keys). Legacy format
+/// `{prefix}_{level}_{millis}_{nanos % 100000}.sst`: the suffix wraps
+/// every 0.1ms and carries no usable ordering, so the key is the millis
+/// timestamp truncated to nanos and same-millis ties fall back to mtime.
+struct SstFileChronology {
+    level: u8,
+    sort_key_nanos: u128,
+    /// Lower bound the global seq counter must exceed on startup.
+    seed_floor: u64,
+}
+
+fn parse_sst_filename(fname: &str) -> Option<SstFileChronology> {
+    let stem = fname.strip_suffix(".sst").unwrap_or(fname);
+    let parts: Vec<&str> = stem.split('_').collect();
+    if parts.len() < 2 {
+        return None;
+    }
+    let level = parts[1].parse::<u8>().ok()?;
+    if parts.len() >= 4 {
+        if let Ok(seq) = parts[3].parse::<u64>() {
+            if parts[3].len() == 20 || seq > 99_999 {
+                return Some(SstFileChronology {
+                    level,
+                    sort_key_nanos: seq as u128,
+                    seed_floor: seq,
+                });
+            }
+        }
+    }
+    if parts.len() >= 3 {
+        if let Ok(millis) = parts[2].parse::<u64>() {
+            let key = millis as u128 * 1_000_000;
+            return Some(SstFileChronology {
+                level,
+                sort_key_nanos: key,
+                seed_floor: u64::try_from(key + 1_000_000).unwrap_or(u64::MAX),
+            });
+        }
+    }
+    None
+}
+
 impl SSTable {
 
     pub fn verify_blocks(&self, start_pos: usize, end_pos: usize) -> io::Result<()> {
@@ -731,11 +793,16 @@ impl SSTable {
 
     pub fn create(level: u8, entries: &BTreeMap<Vec<u8>, KVEntry>, base_path: &Path, table_type: TableType, rate_limit_mb: Option<f64>, verify_checksums: bool) -> io::Result<Self> {
         let mut attempts = 0;
+        let mut exists_attempts = 0;
         let mut rate_limiter = rate_limit_mb.map(TokenBucket::new);
         loop {
-            let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e| io::Error::new(io::ErrorKind::Other, e))?.as_millis();
-            let timestamp_nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
-            let filename = format!("{}_{}_{}_{}.sst", 
+            // Monotonic seq (never a wrapping timestamp suffix) embedded
+            // zero-padded so filenames stay lexicographically chronological
+            // and parseable by parse_sst_filename. The millis component is
+            // derived from the seq so the filename is self-consistent.
+            let seq = alloc_sstable_seq();
+            let timestamp = seq / 1_000_000;
+            let filename = format!("{}_{}_{}_{:020}.sst",
                 match table_type {
                     TableType::History => "history",
                     TableType::Cookies => "cookies",
@@ -744,16 +811,16 @@ impl SSTable {
                     TableType::Settings => "settings",
                     TableType::Bookmarks => "bookmarks",
                     TableType::BinaryStore => "binarystore",
-                }, 
-                level, timestamp, timestamp_nanos % 100000);
+                },
+                level, timestamp, seq);
             let file_path = base_path.join(filename);
-            
-            let res = (|| {
+
+            let res: io::Result<SSTable> = (|| {
                 let mut file = retry_on_permission_denied(|| {
                     OpenOptions::new()
                         .read(true)
                         .write(true)
-                        .create(true)
+                        .create_new(true)
                         .open(&file_path)
                 })?;
 
@@ -908,6 +975,12 @@ impl SSTable {
 
             match res {
                 Ok(sstable) => return Ok(sstable),
+                // Lost a create_new race (e.g. a legacy/colliding name):
+                // retry immediately with the next monotonic seq instead of
+                // overwriting the existing SSTable.
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists && exists_attempts < 100 => {
+                    exists_attempts += 1;
+                }
                 Err(_e) if attempts < 5 => {
                     attempts += 1;
                     std::thread::sleep(std::time::Duration::from_millis(100));
@@ -1316,32 +1389,76 @@ impl LSMTree {
                 TableType::BinaryStore => "binarystore",
             };
             
-            let mut loaded_sstables: Vec<(u8, Arc<SSTable>)> = Vec::new();
+            // (level, filename chronology key, mtime key, path). Readers
+            // (get_raw, scan_with_predicate, streaming_iter) scan each
+            // level in reverse assuming newest-last, so loaded tables must
+            // be sorted chronologically ascending per level -- fs::read_dir
+            // order is arbitrary and previously let an older L0 table
+            // shadow a live key in a newer one after a cold restart.
+            let mut loaded_sstables: Vec<(u8, u128, u128, PathBuf)> = Vec::new();
 
             for entry in entries.flatten() {
                 let path = entry.path();
                 if path.extension().map_or(false, |ext| ext == "sst") {
                     if let Some(fname) = path.file_name().and_then(|n| n.to_str()) {
                         if fname.starts_with(prefix) {
+                            let mtime_key: u128 = entry
+                                .metadata()
+                                .ok()
+                                .and_then(|m| m.modified().ok())
+                                .map(|t| {
+                                    t.duration_since(UNIX_EPOCH)
+                                        .map(|d| d.as_nanos())
+                                        .unwrap_or(0)
+                                })
+                                .unwrap_or(0);
                             // Parse level from filename: prefix_level_timestamp_count.sst
-                            let parts: Vec<&str> = fname.split('_').collect();
-                            if parts.len() >= 2 {
-                                if let Ok(level) = parts[1].parse::<u8>() {
-                                    if level < 10 {
-                                        if let Ok(sst) = SSTable::open(path, level, config.lsm_tree.verify_checksums) {
-                                            loaded_sstables.push((level, Arc::new(sst)));
-                                        }
+                            let (level, sort_key) = match parse_sst_filename(fname) {
+                                Some(chronology) => {
+                                    // Seed the global seq counter past every
+                                    // existing file so post-restart SSTables
+                                    // always sort after pre-restart ones.
+                                    NEXT_SSTABLE_SEQ.fetch_max(
+                                        chronology.seed_floor.saturating_add(1),
+                                        AtomicOrdering::SeqCst,
+                                    );
+                                    (chronology.level, chronology.sort_key_nanos)
+                                }
+                                None => {
+                                    // Unparseable legacy name: preserve the
+                                    // old loadability, keyed by mtime.
+                                    let parts: Vec<&str> = fname.split('_').collect();
+                                    if parts.len() < 2 {
+                                        continue;
+                                    }
+                                    match parts[1].parse::<u8>() {
+                                        Ok(level) => (level, mtime_key),
+                                        Err(_) => continue,
                                     }
                                 }
+                            };
+                            if level < 10 {
+                                loaded_sstables.push((level, sort_key, mtime_key, path));
                             }
                         }
                     }
                 }
             }
-            
-            // Add to levels
-            for (level, sst) in loaded_sstables {
-                levels[level as usize].write().push(sst);
+
+            loaded_sstables.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+
+            // Add to levels in ascending chronological order (newest last).
+            // WAL entries were already replayed into the memtables above and
+            // keep their existing precedence over SSTables in every reader.
+            for (level, _, _, path) in loaded_sstables {
+                if let Ok(sst) = SSTable::open(path, level, config.lsm_tree.verify_checksums) {
+                    levels[level as usize].write().push(Arc::new(sst));
+                }
             }
         }
         
@@ -3298,5 +3415,128 @@ mod tests {
             drop(tree);
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn cold_restart_returns_newest_l0_value_regardless_of_mtime_order() {
+        // Filename chronology: legacy suffix carries no ordering, new
+        // zero-padded seq sorts after the legacy file in the same millis.
+        let legacy = parse_sst_filename("localstore_0_1700000000000_12345.sst").unwrap();
+        assert_eq!(legacy.level, 0);
+        assert_eq!(legacy.sort_key_nanos, 1_700_000_000_000_000_000u128);
+        let new_format =
+            parse_sst_filename("localstore_0_1700000000000_01700000000000000001.sst").unwrap();
+        assert_eq!(new_format.sort_key_nanos, 1_700_000_000_000_000_001u128);
+        assert!(new_format.sort_key_nanos > legacy.sort_key_nanos);
+        assert!(new_format.seed_floor > legacy.sort_key_nanos as u64);
+
+        let dir = make_temp_dir("cold_restart_l0_order");
+        let key = b"cold_restart_key".to_vec();
+        let mut config = crate::core::config::ZawraDBConfig::default();
+        // Keep all three flushes in L0 (no compaction) for this test.
+        config.lsm_tree.max_level0_files = 64;
+
+        {
+            let tree = LSMTree::new(
+                &dir,
+                TableType::LocalStore,
+                64 * 1024,
+                config.clone(),
+            )
+            .unwrap();
+            tree.put(key.clone(), b"v1_oldest".to_vec()).unwrap();
+            tree.flush().unwrap();
+            tree.put(key.clone(), b"v2_middle".to_vec()).unwrap();
+            tree.flush().unwrap();
+            tree.put(key.clone(), b"v3_newest".to_vec()).unwrap();
+            tree.flush().unwrap();
+
+            assert_eq!(tree.get(&key).unwrap().value, b"v3_newest");
+            assert_eq!(
+                tree.inner.levels[0].read().len(),
+                3,
+                "each flush must publish a distinct L0 SSTable (no create collision overwrite)"
+            );
+        }
+
+        let mut sst_files: Vec<PathBuf> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().map_or(false, |ext| ext == "sst"))
+            .collect();
+        sst_files.sort();
+        assert_eq!(sst_files.len(), 3);
+        for w in sst_files.windows(2) {
+            let a = parse_sst_filename(w[0].file_name().unwrap().to_str().unwrap()).unwrap();
+            let b = parse_sst_filename(w[1].file_name().unwrap().to_str().unwrap()).unwrap();
+            assert!(
+                a.sort_key_nanos < b.sort_key_nanos,
+                "SSTable filenames must carry strictly increasing seqs: {:?} !< {:?}",
+                w[0],
+                w[1]
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            // Scramble mtimes into exact reverse chronological order: the
+            // oldest SSTable gets the newest mtime. Reload ordering must
+            // come from the filename seq, not mtime or readdir order.
+            for (i, path) in sst_files.iter().enumerate() {
+                let year = 2030 - 5 * i as i64;
+                let stamp = format!("{}01010000", year);
+                let status = std::process::Command::new("touch")
+                    .arg("-t")
+                    .arg(&stamp)
+                    .arg(path)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "touch -t {} {:?} failed", stamp, path);
+            }
+        }
+
+        // Cold restart: WAL was truncated by the quiet flushes, so the
+        // value can only come from the correctly ordered L0 SSTables.
+        let tree = LSMTree::new(&dir, TableType::LocalStore, 64 * 1024, config).unwrap();
+
+        let l0_chronology: Vec<u128> = tree
+            .inner
+            .levels[0]
+            .read()
+            .iter()
+            .map(|s| {
+                parse_sst_filename(s.file_path.file_name().unwrap().to_str().unwrap())
+                    .unwrap()
+                    .sort_key_nanos
+            })
+            .collect();
+        assert_eq!(l0_chronology.len(), 3);
+        assert!(
+            l0_chronology.windows(2).all(|w| w[0] < w[1]),
+            "loaded L0 SSTables must be ascending chronological (newest last), got {:?}",
+            l0_chronology
+        );
+
+        assert_eq!(
+            tree.get(&key).unwrap().value,
+            b"v3_newest",
+            "cold restart returned a stale L0 value"
+        );
+        let scanned = tree.scan_prefix(&[]);
+        assert_eq!(
+            scanned.iter().find(|e| e.key == key).unwrap().value,
+            b"v3_newest",
+            "scan_with_predicate returned a stale L0 value after cold restart"
+        );
+        let streamed: Vec<KVEntry> = tree.streaming_iter(&[]).map(|r| r.unwrap()).collect();
+        assert_eq!(
+            streamed.iter().find(|e| e.key == key).unwrap().value,
+            b"v3_newest",
+            "streaming_iter returned a stale L0 value after cold restart"
+        );
+
+        drop(tree);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
