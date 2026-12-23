@@ -1,5 +1,8 @@
 pub mod core;
 pub mod ffi;
+pub mod vault;
+
+pub use crate::vault::{KdfParams, Vault, VaultError};
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

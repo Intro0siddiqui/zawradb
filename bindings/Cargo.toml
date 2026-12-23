@@ -34,6 +34,11 @@ toml = "1.1.2"
 serde_json = "1.0.149"
 lz4_flex = "0.11"
 
+# Credential Vault (pure Rust, cross-platform, no C crypto deps)
+chacha20poly1305 = "0.10"
+argon2 = "0.5"
+zeroize = "1.8"
+
 [dev-dependencies]
 criterion = "0.4"
 rand = "0.8"
