@@ -1509,14 +1509,28 @@ impl LSMTree {
         let inner_clone = Arc::clone(&inner);
         std::thread::spawn(move || {
             // Set thread priorities (lowest)
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
+            // SAFETY: Calling libc `setpriority(PRIO_PROCESS, 0, 20)` affects only the
+            // calling thread under Linux NPTL; no pointers or Rust invariants are involved.
             unsafe {
                 extern "C" {
                     fn setpriority(which: i32, who: i32, prio: i32) -> i32;
                 }
                 setpriority(0, 0, 20);
             }
+            #[cfg(target_os = "macos")]
+            // SAFETY: Calling libSystem `pthread_set_qos_class_self_np` with
+            // `QOS_CLASS_BACKGROUND` (0x09) and relative priority 0 is thread-local
+            // and touches no pointers.
+            unsafe {
+                extern "C" {
+                    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+                }
+                pthread_set_qos_class_self_np(0x09, 0);
+            }
             #[cfg(windows)]
+            // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle for the calling
+            // thread; `SetThreadPriority(..., THREAD_PRIORITY_LOWEST)` takes no pointers.
             unsafe {
                 extern "system" {
                     fn GetCurrentThread() -> *mut std::ffi::c_void;
@@ -1619,14 +1633,28 @@ impl LSMTree {
         // Start background flush worker thread
         let flush_inner = Arc::clone(&inner);
         std::thread::spawn(move || {
-            #[cfg(unix)]
+            #[cfg(target_os = "linux")]
+            // SAFETY: Calling libc `setpriority(PRIO_PROCESS, 0, 20)` affects only the
+            // calling thread under Linux NPTL; no pointers or Rust invariants are involved.
             unsafe {
                 extern "C" {
                     fn setpriority(which: i32, who: i32, prio: i32) -> i32;
                 }
                 setpriority(0, 0, 20);
             }
+            #[cfg(target_os = "macos")]
+            // SAFETY: Calling libSystem `pthread_set_qos_class_self_np` with
+            // `QOS_CLASS_BACKGROUND` (0x09) and relative priority 0 is thread-local
+            // and touches no pointers.
+            unsafe {
+                extern "C" {
+                    fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+                }
+                pthread_set_qos_class_self_np(0x09, 0);
+            }
             #[cfg(windows)]
+            // SAFETY: `GetCurrentThread()` returns a valid pseudo-handle for the calling
+            // thread; `SetThreadPriority(..., THREAD_PRIORITY_LOWEST)` takes no pointers.
             unsafe {
                 extern "system" {
                     fn GetCurrentThread() -> *mut std::ffi::c_void;

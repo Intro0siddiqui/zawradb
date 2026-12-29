@@ -619,8 +619,11 @@ fn restrict_dir_permissions(path: &Path) -> Result<(), VaultError> {
 }
 
 #[cfg(not(unix))]
-fn restrict_dir_permissions(_path: &Path) -> Result<(), VaultError> {
-    Ok(())
+fn restrict_dir_permissions(path: &Path) -> Result<(), VaultError> {
+    Err(VaultError::IoError(format!(
+        "owner-only ACL enforcement is not implemented on this platform for {:?}",
+        path
+    )))
 }
 
 #[cfg(unix)]
@@ -653,8 +656,11 @@ fn restrict_tree_permissions(root: &Path) -> Result<(), VaultError> {
 }
 
 #[cfg(not(unix))]
-fn restrict_tree_permissions(_root: &Path) -> Result<(), VaultError> {
-    Ok(())
+fn restrict_tree_permissions(root: &Path) -> Result<(), VaultError> {
+    Err(VaultError::IoError(format!(
+        "recursive owner-only ACL enforcement is not implemented on this platform for {:?}",
+        root
+    )))
 }
 
 #[cfg(test)]
