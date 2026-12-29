@@ -1,7 +1,7 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Write, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
@@ -10,11 +10,17 @@ use crate::core::format::BDBLogEntry;
 
 const WAL_CHANNEL_CAPACITY: usize = 4096;
 
+enum WalMsg {
+    Entry(Vec<u8>),
+    Stop,
+}
+
 pub struct WALManager {
-    sender: Sender<Vec<u8>>,
+    sender: Sender<WalMsg>,
     writer: Arc<Mutex<BufWriter<File>>>,
     path: PathBuf,
     stop_signal: Arc<AtomicBool>,
+    flush_state: Arc<(Mutex<bool>, Condvar)>,
     writer_thread: Option<thread::JoinHandle<()>>,
     flush_thread: Option<thread::JoinHandle<()>>,
 }
@@ -31,37 +37,68 @@ impl WALManager {
 
         let writer = Arc::new(Mutex::new(BufWriter::with_capacity(32 * 1024, file)));
         let stop_signal = Arc::new(AtomicBool::new(false));
+        let flush_state = Arc::new((Mutex::new(false), Condvar::new()));
 
-        let (sender, receiver): (Sender<Vec<u8>>, crossbeam_channel::Receiver<Vec<u8>>) = bounded(WAL_CHANNEL_CAPACITY);
+        let (sender, receiver): (Sender<WalMsg>, crossbeam_channel::Receiver<WalMsg>) = bounded(WAL_CHANNEL_CAPACITY);
 
         let writer_clone = Arc::clone(&writer);
-        let stop_clone = Arc::clone(&stop_signal);
+        let writer_flush_state = Arc::clone(&flush_state);
 
         let writer_thread = thread::spawn(move || {
-            while !stop_clone.load(Ordering::Relaxed) {
-                match receiver.recv_timeout(Duration::from_millis(1)) {
-                    Ok(bytes) => {
-                        let mut w = writer_clone.lock().unwrap();
-                        let _ = w.write_all(&bytes);
+            while let Ok(msg) = receiver.recv() {
+                match msg {
+                    WalMsg::Entry(bytes) => {
+                        {
+                            let mut w = writer_clone.lock().unwrap();
+                            let _ = w.write_all(&bytes);
+                        }
+                        let (lock, cvar) = &*writer_flush_state;
+                        let mut dirty = lock.lock().unwrap();
+                        if !*dirty {
+                            *dirty = true;
+                            cvar.notify_one();
+                        }
                     }
-                    Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                    Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+                    WalMsg::Stop => break,
                 }
             }
-            while let Ok(bytes) = receiver.try_recv() {
-                let mut w = writer_clone.lock().unwrap();
-                let _ = w.write_all(&bytes);
+            while let Ok(msg) = receiver.try_recv() {
+                if let WalMsg::Entry(bytes) = msg {
+                    let mut w = writer_clone.lock().unwrap();
+                    let _ = w.write_all(&bytes);
+                }
             }
         });
 
         let flush_writer = Arc::clone(&writer);
         let flush_stop = Arc::clone(&stop_signal);
+        let flush_thread_state = Arc::clone(&flush_state);
         let flush_thread = thread::spawn(move || {
-            while !flush_stop.load(Ordering::Relaxed) {
-                thread::sleep(Duration::from_millis(5));
-                let mut w = flush_writer.lock().unwrap();
-                let _ = w.flush();
-                let _ = w.get_ref().sync_all();
+            loop {
+                let dirty = {
+                    let (lock, cvar) = &*flush_thread_state;
+                    let mut guard = lock.lock().unwrap();
+                    while !*guard && !flush_stop.load(Ordering::Acquire) {
+                        guard = cvar.wait(guard).unwrap();
+                    }
+                    let was_dirty = *guard;
+                    *guard = false;
+                    was_dirty
+                };
+                if dirty {
+                    // Coalesce burst writes before flushing and fsyncing once.
+                    thread::sleep(Duration::from_millis(5));
+                    {
+                        let (lock, _) = &*flush_thread_state;
+                        let mut guard = lock.lock().unwrap();
+                        *guard = false;
+                    }
+                    let mut w = flush_writer.lock().unwrap();
+                    let _ = w.flush();
+                    let _ = w.get_ref().sync_all();
+                } else if flush_stop.load(Ordering::Acquire) {
+                    break;
+                }
             }
             let mut w = flush_writer.lock().unwrap();
             let _ = w.flush();
@@ -73,6 +110,7 @@ impl WALManager {
             writer,
             path: path.to_path_buf(),
             stop_signal,
+            flush_state,
             writer_thread: Some(writer_thread),
             flush_thread: Some(flush_thread),
         })
@@ -81,7 +119,7 @@ impl WALManager {
     pub fn log(&self, entry: &mut BDBLogEntry) -> io::Result<()> {
         let mut buf = Vec::with_capacity(256);
         entry.write(&mut buf)?;
-        self.sender.send(buf).map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))
+        self.sender.send(WalMsg::Entry(buf)).map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e))
     }
 
     pub fn read_all(&self) -> io::Result<Vec<BDBLogEntry>> {
@@ -115,10 +153,12 @@ impl WALManager {
     }
 
     pub fn stop_flush_thread(&mut self) {
-        self.stop_signal.store(true, Ordering::Relaxed);
         if let Some(handle) = self.writer_thread.take() {
+            let _ = self.sender.send(WalMsg::Stop);
             let _ = handle.join();
         }
+        self.stop_signal.store(true, Ordering::Release);
+        self.flush_state.1.notify_all();
         if let Some(handle) = self.flush_thread.take() {
             let _ = handle.join();
         }
@@ -158,13 +198,7 @@ where
 
 impl Drop for WALManager {
     fn drop(&mut self) {
-        self.stop_signal.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.writer_thread.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.flush_thread.take() {
-            let _ = handle.join();
-        }
+        self.stop_flush_thread();
     }
 }
 
