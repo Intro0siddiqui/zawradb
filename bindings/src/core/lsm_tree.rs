@@ -290,25 +290,43 @@ fn read_compressed_entry<R: io::Read>(reader: &mut R, full_key: &[u8]) -> io::Re
         }
     }
     let entry_type = entry_type_res?.into();
-    let shared = crate::core::format::read_varint(reader)? as usize;
-    let non_shared = crate::core::format::read_varint(reader)? as usize;
-    let value_len = crate::core::format::read_varint(reader)? as usize;
+    let shared_u64 = crate::core::format::read_varint(reader)?;
+    let non_shared_u64 = crate::core::format::read_varint(reader)?;
+    let value_len_u64 = crate::core::format::read_varint(reader)?;
 
-    if value_len > 100 * 1024 * 1024 {
+    if non_shared_u64 > BDBLogEntry::MAX_KEY_LEN {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "non_shared key_len suspiciously large"));
+    }
+    if value_len_u64 > BDBLogEntry::MAX_VALUE_LEN {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "value_len suspiciously large"));
     }
 
-    let mut key_suffix = vec![0u8; non_shared];
+    let shared = usize::try_from(shared_u64).unwrap_or(full_key.len()).min(full_key.len());
+    let non_shared = usize::try_from(non_shared_u64)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non_shared overflows usize"))?;
+    let value_len = usize::try_from(value_len_u64)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "value_len overflows usize"))?;
+
+    let mut key_suffix = Vec::new();
+    key_suffix.try_reserve_exact(non_shared)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "key_suffix allocation failed"))?;
+    key_suffix.resize(non_shared, 0u8);
     reader.read_exact(&mut key_suffix)?;
 
-    let mut key = Vec::with_capacity(shared + non_shared);
+    let total_key = shared.checked_add(non_shared)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "key length overflow"))?;
+    let mut key = Vec::new();
+    key.try_reserve_exact(total_key)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "key allocation failed"))?;
     if shared > 0 {
-        let len = full_key.len().min(shared);
-        key.extend_from_slice(&full_key[..len]);
+        key.extend_from_slice(&full_key[..shared]);
     }
     key.extend_from_slice(&key_suffix);
 
-    let mut value = vec![0u8; value_len];
+    let mut value = Vec::new();
+    value.try_reserve_exact(value_len)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "value allocation failed"))?;
+    value.resize(value_len, 0u8);
     reader.read_exact(&mut value)?;
 
     let timestamp = reader.read_u64::<LittleEndian>()?;
@@ -1107,7 +1125,8 @@ impl SSTable {
         let index_offset = footer.index_offset as usize;
         let footer_start = mmap.len() - BDB_FOOTER_SIZE;
         if index_offset > 0 && index_offset < footer_start {
-            let mut index_cursor = io::Cursor::new(&mmap[index_offset..footer_start]);
+            let index_slice = &mmap[index_offset..footer_start];
+            let mut index_cursor = io::Cursor::new(index_slice);
             if let Ok(entry_count) = index_cursor.read_u64::<LittleEndian>() {
                 for _ in 0..entry_count {
                     if let (Ok(position), Ok(size), Ok(timestamp), Ok(key_len)) = (
@@ -1116,7 +1135,16 @@ impl SSTable {
                         index_cursor.read_u64::<LittleEndian>(),
                         index_cursor.read_u64::<LittleEndian>(),
                     ) {
-                        let mut key = vec![0u8; key_len as usize];
+                        let remaining = (index_slice.len() as u64).saturating_sub(index_cursor.position());
+                        if key_len > BDBLogEntry::MAX_KEY_LEN || key_len > remaining {
+                            eprintln!("[BROWSER-DB] WARN: corrupt SSTable index key_len={} (remaining={}); truncating index load", key_len, remaining);
+                            break;
+                        }
+                        let mut key = Vec::new();
+                        if key.try_reserve_exact(key_len as usize).is_err() {
+                            break;
+                        }
+                        key.resize(key_len as usize, 0u8);
                         if index_cursor.read_exact(&mut key).is_ok() {
                             index.push(IndexEntry {
                                 key,

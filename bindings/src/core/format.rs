@@ -294,15 +294,41 @@ impl BDBLogEntry {
         Ok(bytes_written)
     }
 
+    pub const MAX_KEY_LEN: u64 = 16 * 1024 * 1024;
+    pub const MAX_VALUE_LEN: u64 = 100 * 1024 * 1024;
+
     pub fn read<R: Read>(reader: &mut R, version: u8) -> io::Result<Self> {
         let entry_type = reader.read_u8()?.into();
         let key_len = read_varint(reader)?;
         let value_len = read_varint(reader)?;
-        
-        let mut key = vec![0u8; key_len as usize];
+
+        if key_len > Self::MAX_KEY_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt entry: key_len={} exceeds max {}", key_len, Self::MAX_KEY_LEN),
+            ));
+        }
+        if value_len > Self::MAX_VALUE_LEN {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("corrupt entry: value_len={} exceeds max {}", value_len, Self::MAX_VALUE_LEN),
+            ));
+        }
+
+        let key_cap = usize::try_from(key_len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "key_len overflows usize"))?;
+        let mut key = Vec::new();
+        key.try_reserve_exact(key_cap)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "key allocation failed"))?;
+        key.resize(key_cap, 0u8);
         reader.read_exact(&mut key)?;
-        
-        let mut value = vec![0u8; value_len as usize];
+
+        let val_cap = usize::try_from(value_len)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "value_len overflows usize"))?;
+        let mut value = Vec::new();
+        value.try_reserve_exact(val_cap)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "value allocation failed"))?;
+        value.resize(val_cap, 0u8);
         reader.read_exact(&mut value)?;
         
         let timestamp = reader.read_u64::<LittleEndian>()?;
